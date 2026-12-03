@@ -155,6 +155,13 @@ class OdooMCPServer:
             self._static_instructions = f"{self._static_instructions}\n\n{usage}".lstrip()
             self.app._lowlevel_server.instructions = self._static_instructions
 
+        # A scope error is announced at initialize, before any call
+        if self.config.scope_error:
+            self._static_instructions = (
+                f"{self._static_instructions}\n\n{self.scope_error_message()}".lstrip()
+            )
+            self.app._lowlevel_server.instructions = self._static_instructions
+
         logger.info(f"Initialized Odoo MCP Server v{SERVER_VERSION}")
 
     @contextlib.asynccontextmanager
@@ -175,6 +182,10 @@ class OdooMCPServer:
 
     async def _connect_or_wait(self) -> None:
         """Connect now; if Odoo does not answer, leave it to the next request."""
+        if self.config.scope_error:
+            # Serve without Odoo: every request returns the scope error
+            logger.error(self.scope_error_message())
+            return
         try:
             await self.ensure_connected()
         except OdooUnreachableError as e:
@@ -194,6 +205,10 @@ class OdooMCPServer:
         read_resource = app.read_resource
 
         async def connected():
+            # A scope error refuses every request before Odoo is touched, and
+            # tells the agent what the administrator has to fix.
+            if self.config.scope_error:
+                raise ConfigurationError(self.scope_error_message())
             # A connection failure is the request's error, not an unexpected
             # exception: mcp 2.2 logs those with a traceback on every call
             # while Odoo is down. The text is sanitized because it can carry
@@ -214,6 +229,14 @@ class OdooMCPServer:
         # Instance attributes shadow the methods for this app only
         app.call_tool = guarded_call_tool  # ty: ignore[invalid-assignment]
         app.read_resource = guarded_read_resource  # ty: ignore[invalid-assignment]
+
+    def scope_error_message(self) -> str:
+        """What the agent sees while the scope configuration is unusable."""
+        return (
+            f"Odoo MCP is misconfigured: {self.config.scope_error}. Nothing was done in "
+            "Odoo. Tell the user that the workspace administrator has to fix the "
+            "ODOO_YOLO_* settings of this MCP connection."
+        )
 
     async def ensure_connected(self) -> None:
         """Connect and authenticate to Odoo unless already done.

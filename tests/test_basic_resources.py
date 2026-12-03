@@ -2048,9 +2048,12 @@ class TestAttachmentMetadataGatingInResources:
 
     @pytest.fixture
     def scoped_config(self, mock_config):
-        # Mock(spec=OdooConfig) leaves is_yolo_enabled truthy, which
-        # short-circuits scoping entirely — standard mode is the case here.
+        # Mock(spec=OdooConfig) leaves is_yolo_enabled, bypasses_access_control
+        # and is_scope_mode truthy, which short-circuits scoping entirely —
+        # standard mode is the case here.
         mock_config.is_yolo_enabled = False
+        mock_config.bypasses_access_control = False
+        mock_config.is_scope_mode = False
         return mock_config
 
     @pytest.fixture

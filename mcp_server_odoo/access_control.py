@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .config import OdooConfig
+from .config import SCOPE_ENV_VARS, SCOPE_OPERATIONS, OdooConfig
 from .error_handling import ValidationError
 from .odoo_errors import http_error_message
 
@@ -138,9 +138,17 @@ class AccessController:
         # Parse base URL
         self.base_url = config.url.rstrip("/")
 
+        # Scope mode: permissions come from the ODOO_YOLO_* lists, no MCP module
+        if config.is_scope_mode:
+            logger.warning(
+                f"YOLO mode (SCOPED): MCP module not used, access limited to "
+                f"{config.describe_scope()}"
+            )
+            return
+
         # In YOLO mode, skip API key validation and MCP checks
         if config.is_yolo_enabled:
-            mode_desc = "READ-ONLY" if config.yolo_mode == "read" else "FULL ACCESS"
+            mode_desc = config.yolo_mode_description
             logger.warning(
                 f"🚨 YOLO mode ({mode_desc}): Access control bypassed! "
                 f"All models accessible, MCP security disabled."
@@ -352,7 +360,7 @@ class AccessController:
             self._cache.clear()
         logger.info("Cleared access control cache")
 
-    def get_enabled_models(self) -> List[Dict[str, str]]:
+    def get_enabled_models(self) -> List[Dict[str, Any]]:
         """Get list of all MCP-enabled models.
 
         Returns:
@@ -361,6 +369,20 @@ class AccessController:
         Raises:
             AccessControlError: If request fails
         """
+        # Scope mode: the readable models, with their operations in the
+        # module's shape. ODOO_YOLO_READ=* gives the YOLO sentinel below.
+        if self.config.is_scope_mode and not self.config.scope_for("read").all_models:
+            return [
+                {
+                    "model": model,
+                    "name": model,
+                    "operations": {
+                        op: self.config.scope_for(op).covers(model) for op in SCOPE_OPERATIONS
+                    },
+                }
+                for model in sorted(self.config.scope_for("read").models)
+            ]
+
         # In YOLO mode, return empty list (all models are allowed)
         if self.config.is_yolo_enabled:
             logger.debug("YOLO mode: All models are accessible")
@@ -392,6 +414,9 @@ class AccessController:
         Returns:
             True if model is enabled, False otherwise
         """
+        if self.config.is_scope_mode:
+            return self.config.scope_for("read").covers(model)
+
         # In YOLO mode, all models are enabled
         if self.config.is_yolo_enabled:
             logger.debug(f"YOLO mode: Model '{model}' is accessible")
@@ -416,6 +441,16 @@ class AccessController:
         Raises:
             AccessControlError: If request fails
         """
+        if self.config.is_scope_mode:
+            return ModelPermissions(
+                model=model,
+                enabled=self.config.scope_for("read").covers(model),
+                can_read=self.config.scope_for("read").covers(model),
+                can_write=self.config.scope_for("write").covers(model),
+                can_create=self.config.scope_for("create").covers(model),
+                can_unlink=self.config.scope_for("unlink").covers(model),
+            )
+
         # In YOLO mode, return permissions based on mode level
         if self.config.is_yolo_enabled:
             if self.config.yolo_mode == "read":
@@ -477,17 +512,29 @@ class AccessController:
         Returns:
             Tuple of (allowed, error_message)
         """
+        read_operations = {
+            "read",
+            "search",
+            "search_read",
+            "fields_get",
+            "count",
+            "search_count",
+        }
+
+        if self.config.is_scope_mode:
+            permission = "read" if operation in read_operations else operation
+            if permission == "delete":
+                permission = "unlink"
+            if permission not in SCOPE_OPERATIONS:
+                return False, f"Operation '{operation}' not allowed in scope mode"
+            if self.config.scope_for(permission).covers(model):
+                return True, None
+            return False, (
+                f"{permission} not allowed on {model} (not in {SCOPE_ENV_VARS[permission]})"
+            )
+
         # In YOLO mode, check based on mode level
         if self.config.is_yolo_enabled:
-            read_operations = {
-                "read",
-                "search",
-                "search_read",
-                "fields_get",
-                "count",
-                "search_count",
-            }
-
             if operation in read_operations:
                 return True, None
             elif self.config.yolo_mode == "true":
@@ -546,6 +593,9 @@ class AccessController:
         Returns:
             List of enabled model names
         """
+        if self.config.is_scope_mode:
+            return [m for m in models if self.config.scope_for("read").covers(m)]
+
         # In YOLO mode, all models are enabled
         if self.config.is_yolo_enabled:
             logger.debug(f"YOLO mode: All {len(models)} models are accessible")
@@ -685,8 +735,16 @@ def document_scope_domain(
             permission cannot be retrieved.
     """
     link = DOCUMENT_LINKS.get(model)
-    if config.is_yolo_enabled or not link:
+    if config.bypasses_access_control or not link:
         return None
+    if config.is_scope_mode:
+        # The owners allowing the operation are the operation's own list
+        scope = config.scope_for(operation)
+        if scope.all_models:
+            return None
+        if not scope.models:
+            return [(link, "=", False)]
+        return ["|", (link, "=", False), (link, "in", sorted(scope.models))]
     enabled = access_controller.get_enabled_models()
     names = []
     for entry in enabled:
@@ -773,7 +831,10 @@ def check_related_paths(
     allowed: record reads show its name too. Unknown fields are left to Odoo,
     which refuses them.
     """
-    if config.is_yolo_enabled:
+    if config.bypasses_access_control:
+        return
+    if config.is_scope_mode and config.scope_for("read").all_models:
+        # Every relation is readable; skip the fields_get walk
         return
     walker = _PathWalker(connection, access_controller)
     if domain:

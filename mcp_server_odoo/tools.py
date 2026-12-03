@@ -45,7 +45,7 @@ from .access_control import (
     document_scope_domain,
 )
 from .binary_reads import read_without_binary_payloads, uses_odoo_20_binaries
-from .config import OdooConfig, max_offset_for
+from .config import SCOPE_ENV_VARS, OdooConfig, max_offset_for
 from .error_handling import (
     MCPPermissionError,
     NotFoundError,
@@ -1503,9 +1503,11 @@ class OdooToolHandler:
         labels = list(paths) if paths else ["values"] * len(vals_list)
         for values, path in zip(vals_list, labels, strict=True):
             await asyncio.to_thread(self._check_many2one_values, model, values, path)
-        if self.config.is_yolo_enabled:
+        if self.config.bypasses_access_control:
             # Every model is open, and the nested walk must not fail closed
-            # where fields_get does not answer
+            # where fields_get does not answer. Scope mode is gated like
+            # standard mode: a nested create, update or delete on a related
+            # model needs that operation's list to cover it.
             return
         if model in DOCUMENT_LINKS:
             # Both directions. Gating the CURRENT owner stops the escalation:
@@ -3028,11 +3030,16 @@ class OdooToolHandler:
                             ("model", "=like", "base.%"),
                         ]
 
-                        ir_model_fields = await asyncio.to_thread(
-                            self.connection.fields_get, "ir.model"
-                        )
-                        if "abstract" in ir_model_fields:
-                            domain = ["&", ("abstract", "=", False), *domain]
+                        read_scope = self.config.scope_for("read")
+                        if self.config.is_scope_mode and not read_scope.all_models:
+                            # Only the models ODOO_YOLO_READ lists
+                            domain = [("model", "in", sorted(read_scope.models))]
+                        else:
+                            ir_model_fields = await asyncio.to_thread(
+                                self.connection.fields_get, "ir.model"
+                            )
+                            if "abstract" in ir_model_fields:
+                                domain = ["&", ("abstract", "=", False), *domain]
 
                         # Query models from database, capped at
                         # MAX_LISTED_MODELS (context-flood guard for
@@ -3062,35 +3069,60 @@ class OdooToolHandler:
                                 )
 
                         # Prepare response with YOLO mode metadata
-                        mode_desc = (
-                            "READ-ONLY" if self.config.yolo_mode == "read" else "FULL ACCESS"
-                        )
+                        mode_desc = self.config.yolo_mode_description
                         await self._ctx_info(
                             ctx,
                             f"YOLO mode ({mode_desc}): found {len(model_records)} models",
                         )
 
-                        # Global YOLO operation flags — apply to every model
-                        yolo_operations = {
-                            "read": True,
-                            "write": self.config.yolo_mode == "true",
-                            "create": self.config.yolo_mode == "true",
-                            "unlink": self.config.yolo_mode == "true",
-                        }
+                        if self.config.is_scope_mode:
+                            # Global flags: true only where a list is "*"
+                            yolo_operations = {
+                                op: self.config.scope_for(op).all_models
+                                for op in ("read", "write", "create", "unlink")
+                            }
+                            warning = (
+                                "Access is limited to the models in the ODOO_YOLO_* lists "
+                                "(see scope); each model lists its own operations."
+                            )
+                            starred = [
+                                SCOPE_ENV_VARS[op]
+                                for op in ("write", "create", "unlink")
+                                if self.config.scope_for(op).all_models
+                            ]
+                            if starred:
+                                warning += (
+                                    f" {', '.join(starred)} is *, which allows that "
+                                    "operation on every model."
+                                )
+                        else:
+                            # Global YOLO operation flags — apply to every model
+                            yolo_operations = {
+                                "read": True,
+                                "write": self.config.yolo_mode == "true",
+                                "create": self.config.yolo_mode == "true",
+                                "unlink": self.config.yolo_mode == "true",
+                            }
+                            warning = "All models are accessible without MCP security."
 
                         # Create metadata about YOLO mode
                         yolo_metadata = {
                             "enabled": True,
-                            "level": self.config.yolo_mode,  # "read" or "true"
+                            "level": self.config.yolo_mode,  # "read", "true" or "scope"
                             "description": mode_desc,
-                            "warning": "All models are accessible without MCP security.",
+                            "warning": warning,
                             "operations": yolo_operations,
                         }
+                        if self.config.is_scope_mode:
+                            yolo_metadata["scope"] = {
+                                SCOPE_ENV_VARS[op]: self.config.scope_for(op).describe()
+                                for op in ("read", "write", "create", "unlink")
+                            }
 
-                        # Rows carry no per-model operations in YOLO mode: the
-                        # flags are global and already reported once under
-                        # yolo_mode.operations. Standard mode still stamps them
-                        # per row, where they genuinely differ per model.
+                        # Rows carry no per-model operations in read and full
+                        # YOLO mode: the flags are global and already reported
+                        # once under yolo_mode.operations. Standard and scope
+                        # mode stamp them per row, where they differ per model.
                         models_list = [
                             {
                                 "model": record["model"],
@@ -3098,6 +3130,12 @@ class OdooToolHandler:
                             }
                             for record in model_records
                         ]
+                        if self.config.is_scope_mode:
+                            for row in models_list:
+                                row["operations"] = {
+                                    op: self.config.scope_for(op).covers(row["model"])
+                                    for op in ("read", "write", "create", "unlink")
+                                }
 
                         logger.info(
                             f"YOLO mode ({mode_desc}): Listed {len(model_records)} models from database"
@@ -3119,9 +3157,7 @@ class OdooToolHandler:
                     except Exception as e:
                         logger.error(f"Failed to query models in YOLO mode: {e}")
                         # Return error in consistent structure
-                        mode_desc = (
-                            "READ-ONLY" if self.config.yolo_mode == "read" else "FULL ACCESS"
-                        )
+                        mode_desc = self.config.yolo_mode_description
                         return {
                             "yolo_mode": {
                                 "enabled": True,
@@ -3209,7 +3245,10 @@ class OdooToolHandler:
             # In YOLO mode get_enabled_models() returns [] as an
             # "all models allowed" sentinel — report that explicitly
             # instead of claiming zero models are usable.
-            if self.config.is_yolo_enabled:
+            read_scope = self.config.scope_for("read")
+            if self.config.is_scope_mode and not read_scope.all_models:
+                model_names = sorted(read_scope.models)
+            elif self.config.is_yolo_enabled:
                 model_names = None
             else:
                 enabled_models = await asyncio.to_thread(self.access_controller.get_enabled_models)
