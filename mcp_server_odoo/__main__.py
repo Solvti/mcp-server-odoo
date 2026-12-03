@@ -38,11 +38,18 @@ def main(argv: Optional[list[str]] = None) -> int:
   ODOO_USER          Odoo username (fallback if no API key)
   ODOO_PASSWORD      Odoo password (required with username)
   ODOO_DB            Odoo database name (auto-detected if not set)
-  ODOO_YOLO          YOLO mode: off, read, or true (default: off)
-                       off  — standard mode (requires Odoo MCP module)
-                       read — read-only via vanilla XML-RPC, or JSON-2 on
-                              Odoo 19+ with an API key (no module needed)
-                       true — full read/write, same transports as read
+  ODOO_YOLO          YOLO mode: off, read, true or scope (default: off)
+                       off   — standard mode (requires Odoo MCP module)
+                       read  — read-only via vanilla XML-RPC, or JSON-2 on
+                               Odoo 19+ with an API key (no module needed)
+                       true  — full read/write, same transports as read
+                       scope — per-model permissions from the lists below,
+                               same transports as read
+  ODOO_YOLO_READ     Scope mode: models that can be read, comma-separated or *
+  ODOO_YOLO_WRITE    Scope mode: models whose records can be changed
+  ODOO_YOLO_CREATE   Scope mode: models whose records can be created
+  ODOO_YOLO_UNLINK   Scope mode: models whose records can be deleted
+                     (every list is empty by default)
   ODOO_LOCALE        Locale for formatting (e.g. en_US, de_DE)
   ODOO_ALLOWED_COMPANIES  Company IDs to scope every call to (e.g. 1,3)
   ODOO_RPC_TRANSPORT RPC protocol in YOLO mode: auto, xmlrpc or json2 (default: auto)

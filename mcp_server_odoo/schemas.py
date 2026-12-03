@@ -181,8 +181,8 @@ class ModelInfo(BaseModel):
         default=None,
         description=(
             "Allowed operations for this model. Populated per-model in standard "
-            "mode; null in YOLO mode, where the flags are global and reported "
-            "once under yolo_mode.operations."
+            "and scope mode; null in read and full YOLO mode, where the flags are "
+            "global and reported once under yolo_mode.operations."
         ),
     )
 
@@ -191,10 +191,22 @@ class YoloModeInfo(BaseModel):
     """YOLO mode status and configuration."""
 
     enabled: bool = Field(description="Whether YOLO mode is active")
-    level: str = Field(description="YOLO level: 'read' or 'true'")
+    level: str = Field(description="YOLO level: 'read', 'true' or 'scope'")
     description: str = Field(description="Human-readable mode description")
     warning: str = Field(description="Security warning message")
-    operations: ModelOperations = Field(description="Global operation permissions in YOLO mode")
+    operations: ModelOperations = Field(
+        description=(
+            "Global operation permissions in YOLO mode. In scope mode true only "
+            "where the operation's list is '*'; each model lists its own."
+        )
+    )
+    scope: Optional[Dict[str, str]] = Field(
+        default=None,
+        description=(
+            "Scope mode only: each ODOO_YOLO_* list as configured "
+            "('*', comma-separated models, or '(none)')"
+        ),
+    )
 
 
 class ModelsResult(BaseModel):

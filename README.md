@@ -38,6 +38,7 @@ An MCP server that enables AI assistants like Claude to interact with Odoo ERP s
 - Access to an Odoo instance:
   - **Standard mode** (production): Version 16.0+ with the [Odoo MCP module](https://apps.odoo.com/apps/modules/19.0/mcp_server) installed
   - **YOLO mode** (testing/demos): Any Odoo version with XML-RPC enabled (no module required)
+  - **Scope mode** (Odoo without the module, such as Odoo 15 and older): Any Odoo version with XML-RPC enabled, with per-model permissions set in environment variables. See [Scope Mode](#scope-mode-per-model-permissions-without-the-module)
 
 ### Install UV First
 
@@ -307,7 +308,11 @@ The server requires the following environment variables:
 | `ODOO_DB` | No | Database name (auto-detected if not set) | `mycompany` |
 | `ODOO_LOCALE` | No | Language/locale for Odoo responses | `es_ES`, `fr_FR`, `de_DE` |
 | `ODOO_ALLOWED_COMPANIES` | No | Comma-separated company IDs to scope all operations to (multi-company setups) | `1`, `1,3` |
-| `ODOO_YOLO` | No | YOLO mode - bypasses MCP security (⚠️ DEV ONLY) | `off`, `read`, `true` |
+| `ODOO_YOLO` | No | YOLO mode - bypasses MCP security (⚠️ DEV ONLY), or `scope` for per-model permissions without the module (see [Scope Mode](#scope-mode-per-model-permissions-without-the-module)) | `off`, `read`, `true`, `scope` |
+| `ODOO_YOLO_READ` | No | Scope mode: models that can be read, comma-separated, or `*` for every model. Empty by default | `*`, `res.partner,account.move` |
+| `ODOO_YOLO_WRITE` | No | Scope mode: models whose records can be changed, or `*`. Empty by default | `account.move,account.move.line` |
+| `ODOO_YOLO_CREATE` | No | Scope mode: models whose records can be created, or `*`. Empty by default | `account.move.line` |
+| `ODOO_YOLO_UNLINK` | No | Scope mode: models whose records can be deleted, or `*`. Empty by default | `mail.activity` |
 | `ODOO_MCP_ENABLE_METHOD_CALLS` | No | Enable the `call_model_method` tool — requires `ODOO_YOLO=true` (⚠️ Dangerous, see [`call_model_method`](#call_model_method)) | `false`, `true` |
 | `ODOO_RPC_TRANSPORT` | No | RPC protocol in YOLO mode: `auto` (JSON-2 on Odoo 19 and later with an API key, else XML-RPC), `xmlrpc`, or `json2` for Odoo's JSON-2 API (Odoo 19 and later, API key only) | `auto`, `json2` |
 
@@ -543,6 +548,67 @@ YOLO mode allows the MCP server to connect directly to any standard Odoo instanc
 - All operations are logged but not restricted
 - Model listing shows 200+ models instead of just enabled ones
 - In full YOLO mode (`true`), the create, update and delete tools reach every model, scheduled actions (`ir.cron`) and server actions (`ir.actions.server`) included. `call_model_method` refuses to run them directly, but a changed action runs on its next schedule or trigger. This is the same power that an administrator has in the Odoo UI.
+
+### Scope Mode (per-model permissions without the module)
+
+The MCP module, and with it standard mode, needs Odoo 16 or later. On an Odoo without the module, `read` and `true` are the only YOLO levels: every write is blocked, or every model is open to create, update and delete. Scope mode sits between them. It connects like YOLO mode, to the standard XML-RPC endpoints (or JSON-2 on Odoo 19 and later), and takes the permissions of each model from four lists:
+
+| Variable | Operation | Tools that need it |
+|----------|-----------|--------------------|
+| `ODOO_YOLO_READ` | read | `search_records`, `get_record`, `aggregate_records`, `get_fields`, the resources, and every write tool, which reads the record too |
+| `ODOO_YOLO_WRITE` | write | `update_record`, `update_records`, `post_message`, and `upload_attachment` on the record's model |
+| `ODOO_YOLO_CREATE` | create | `create_record`, `create_records`, and `upload_attachment` on `ir.attachment` |
+| `ODOO_YOLO_UNLINK` | unlink (delete) | `delete_record` |
+
+Each list is a comma-separated list of model names, or `*` for every model. Every list is empty by default, so a model must be named to be reachable. For full read access with no writes, `ODOO_YOLO=read` does the same with less to configure.
+
+Example: an agent that reads everything and corrects vendor bills, without creating or deleting anything:
+
+```json
+{
+  "mcpServers": {
+    "odoo": {
+      "command": "uvx",
+      "args": ["mcp-server-odoo"],
+      "env": {
+        "ODOO_URL": "https://odoo.example.com",
+        "ODOO_DB": "production",
+        "ODOO_USER": "ai-agent",
+        "ODOO_API_KEY": "your-api-key-here",
+        "ODOO_YOLO": "scope",
+        "ODOO_YOLO_READ": "*",
+        "ODOO_YOLO_WRITE": "account.move,account.move.line"
+      }
+    }
+  }
+}
+```
+
+#### How scope mode applies the lists
+
+- The lists are checked like the module's allowlist in standard mode, including the models that a call reaches through another model: nested x2many commands, the owners of attachments and messages, and relations in a domain, a grouping or an order. See [How standard mode applies the model allowlist](#how-standard-mode-applies-the-model-allowlist). In the example above, an `update_record` on `account.move` can change its lines with `[1, id, {...}]`, but `[0, 0, {...}]` is refused because `account.move.line` is not in `ODOO_YOLO_CREATE`, and `[2, id]`, `[3, id]`, `[5]` and `[6, 0, ids]` are refused because it is not in `ODOO_YOLO_UNLINK`.
+- `post_message` posts in a record's chatter, so it needs the record's model in `ODOO_YOLO_WRITE`.
+- Lists cover models only. Every field of a writable model can be written, posted and cancelled records included, unless Odoo itself refuses. To narrow that down, give the Odoo user only the access rights and record rules it needs: Odoo applies them to every call, in every mode.
+- `call_model_method` is not available in scope mode, even with `ODOO_MCP_ENABLE_METHOD_CALLS=true`.
+- `*` is accepted in every list. In `ODOO_YOLO_WRITE`, `ODOO_YOLO_CREATE` and `ODOO_YOLO_UNLINK` it allows that operation on every model, so the server logs a warning, and `list_models` repeats it. With `*` in all four lists, scope mode gives the access of `ODOO_YOLO=true` without `call_model_method`.
+- `list_models` shows the four lists under `yolo_mode.scope` and the operations of each model.
+- The `ODOO_YOLO_*` lists are ignored, with a warning, unless `ODOO_YOLO=scope`.
+
+#### When the lists are wrong
+
+These are scope errors:
+
+- all four lists are empty;
+- a model in `ODOO_YOLO_WRITE`, `ODOO_YOLO_CREATE` or `ODOO_YOLO_UNLINK` is not covered by `ODOO_YOLO_READ`, or one of them is `*` while `ODOO_YOLO_READ` is not;
+- a list contains a name that is not a model name, such as `Account Move`.
+
+A scope error does not stop the server, so that the agent using it can tell the user what is wrong instead of losing its Odoo tools without a word. The server starts but does not connect to Odoo. The tools stay listed, and every tool call and resource read returns the error, for example:
+
+```
+Odoo MCP is misconfigured: ODOO_YOLO_WRITE lists account.move, which ODOO_YOLO_READ does not cover. Nothing was done in Odoo. Tell the user that the workspace administrator has to fix the ODOO_YOLO_* settings of this MCP connection.
+```
+
+The same text is added to the `initialize` instructions and logged at startup. Any other configuration error, such as a missing `ODOO_URL`, still stops the server.
 
 ## Usage Examples
 
@@ -916,7 +982,7 @@ The server translates MCP tool calls into Odoo XML-RPC requests, or JSON-2 reque
 
 ### How standard mode applies the model allowlist
 
-In standard mode, the server checks the MCP module's model allowlist before each call. It also checks the models that a call reaches through another model:
+In standard mode, the server checks the MCP module's model allowlist before each call. Scope mode applies its `ODOO_YOLO_*` lists the same way. It also checks the models that a call reaches through another model:
 
 - Nested x2many commands in `values`. A create command (`[0, 0, {...}]`) needs create access on the related model, an update (`[1, id, {...}]`) needs write access, and a delete (`[2, id]`) needs delete access.
 - On a one2many field, a link (`[4, id]`) needs write access on the related model. A removal (`[3, id]`, `[5]` or `[6, 0, ids]`) needs write and delete access, because Odoo deletes the related records when the inverse field cascades. If the related model does not allow deletes, update the link field of the related record instead.

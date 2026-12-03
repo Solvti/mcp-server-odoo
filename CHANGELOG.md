@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Scope mode (`ODOO_YOLO=scope`)**: per-model permissions for an Odoo without the MCP module, such as Odoo 15 and older, where `read` and `true` were the only choices. It connects like YOLO mode and takes the models of each operation from `ODOO_YOLO_READ`, `ODOO_YOLO_WRITE`, `ODOO_YOLO_CREATE` and `ODOO_YOLO_UNLINK`: comma-separated model names, or `*` for every model, all empty by default. The lists are checked like the module's allowlist in standard mode, nested x2many commands, attachment and message owners and related paths included. `*` outside `ODOO_YOLO_READ` logs a warning. `call_model_method` is not available. `list_models` shows the lists and the operations of each model.
+- **Scope errors are reported to the client**: empty lists, a model in a write list that `ODOO_YOLO_READ` does not cover, or an invalid model name do not stop the server. It starts without connecting to Odoo, and every tool call and resource read returns the error, which the `initialize` instructions also carry.
+
+### Changed
+- `get_enabled_models()` is typed `List[Dict[str, Any]]`: its entries can carry an `operations` dict.
+
 ## [0.9.0] - 2026-10-10
 
 ### Added

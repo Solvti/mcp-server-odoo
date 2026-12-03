@@ -6,13 +6,70 @@ for connecting to Odoo via XML-RPC.
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Literal, Optional
+from typing import Dict, FrozenSet, List, Literal, Optional, Tuple
 
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
+
+
+# Operations a scope list grants, in the order the env vars are reported
+SCOPE_OPERATIONS: Tuple[str, ...] = ("read", "write", "create", "unlink")
+
+# Env var that sets each scope list (ODOO_YOLO=scope)
+SCOPE_ENV_VARS: Dict[str, str] = {
+    "read": "ODOO_YOLO_READ",
+    "write": "ODOO_YOLO_WRITE",
+    "create": "ODOO_YOLO_CREATE",
+    "unlink": "ODOO_YOLO_UNLINK",
+}
+
+# Odoo technical model names: lowercase words joined by dots (res.partner,
+# account.move.line, x_custom)
+_MODEL_NAME = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+)*$")
+
+
+@dataclass(frozen=True)
+class ModelScope:
+    """The models one operation is allowed on in scope mode.
+
+    ``all_models`` is the ``*`` wildcard. An empty scope allows nothing.
+    """
+
+    models: FrozenSet[str] = frozenset()
+    all_models: bool = False
+
+    def covers(self, model: str) -> bool:
+        """Whether the operation is allowed on ``model``."""
+        return self.all_models or model in self.models
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.all_models and not self.models
+
+    def describe(self) -> str:
+        """The scope as an admin would write it: ``*``, a list, or ``(none)``."""
+        if self.all_models:
+            return "*"
+        return ",".join(sorted(self.models)) or "(none)"
+
+
+def parse_model_scope(raw: str) -> Tuple[ModelScope, List[str]]:
+    """Parse a comma-separated model list; return the scope and invalid names.
+
+    Items are trimmed and empty items dropped. ``*`` anywhere in the list
+    means every model. Invalid names are returned, not raised, so a scope
+    error never stops the server (see ``OdooConfig.scope_error``).
+    """
+    items = [item.strip() for item in (raw or "").split(",") if item.strip()]
+    if "*" in items:
+        return ModelScope(all_models=True), []
+    invalid = [item for item in items if not _MODEL_NAME.match(item)]
+    valid = frozenset(item for item in items if _MODEL_NAME.match(item))
+    return ModelScope(models=valid), invalid
 
 
 @dataclass
@@ -50,7 +107,15 @@ class OdooConfig:
     session_idle_timeout: Optional[float] = None
 
     # YOLO mode configuration
-    yolo_mode: str = "off"  # "off", "read", or "true"
+    yolo_mode: str = "off"  # "off", "read", "true", or "scope"
+
+    # Model lists for yolo_mode == "scope", as given in ODOO_YOLO_READ,
+    # ODOO_YOLO_WRITE, ODOO_YOLO_CREATE and ODOO_YOLO_UNLINK: comma-separated
+    # model names, or "*" for every model. Empty means no model.
+    yolo_read: str = ""
+    yolo_write: str = ""
+    yolo_create: str = ""
+    yolo_unlink: str = ""
 
     # RPC protocol to Odoo: "auto", "xmlrpc" or "json2" (JSON-2, Odoo 19 and
     # later, API key only)
@@ -69,6 +134,14 @@ class OdooConfig:
     # client will follow them, so the ceiling is enforced rather than assumed.
     max_binary_size: int = 50 * 1024 * 1024
 
+    # Parsed scope lists, filled in __post_init__ (scope mode only)
+    scopes: Dict[str, ModelScope] = field(default_factory=dict, init=False, repr=False)
+
+    # Why the scope configuration is unusable, or None. A scope error does not
+    # stop the server: it starts, every tool call and resource read returns
+    # this text and nothing reaches Odoo, so the agent can tell the user.
+    scope_error: Optional[str] = field(default=None, init=False)
+
     def __post_init__(self):
         """Validate configuration after initialization."""
         if not self.url:
@@ -78,7 +151,7 @@ class OdooConfig:
         if not self.url.startswith(("http://", "https://")):
             raise ValueError("ODOO_URL must start with http:// or https://")
 
-        valid_yolo_modes = {"off", "read", "true"}
+        valid_yolo_modes = {"off", "read", "true", "scope"}
         if self.yolo_mode not in valid_yolo_modes:
             raise ValueError(
                 f"Invalid YOLO mode: {self.yolo_mode}. "
@@ -102,7 +175,7 @@ class OdooConfig:
                 )
             if not self.is_yolo_enabled:
                 raise ValueError(
-                    "ODOO_RPC_TRANSPORT=json2 needs ODOO_YOLO=read or true: standard mode "
+                    "ODOO_RPC_TRANSPORT=json2 needs ODOO_YOLO=read, true or scope: standard mode "
                     "goes through the MCP module's XML-RPC endpoints"
                 )
 
@@ -157,6 +230,8 @@ class OdooConfig:
         if self.max_binary_size <= 0:
             raise ValueError("ODOO_MCP_MAX_BINARY_SIZE must be positive")
 
+        self._validate_scope()
+
         # Without this warning, the silent non-registration is hard to debug.
         if self.enable_method_calls and self.yolo_mode != "true":
             logger.warning(
@@ -164,6 +239,115 @@ class OdooConfig:
                 "(full YOLO mode); current yolo_mode=%r",
                 self.yolo_mode,
             )
+
+    def _validate_scope(self) -> None:
+        """Parse the scope lists and record what makes them unusable.
+
+        Errors go to ``scope_error`` instead of raising: the server still
+        starts and reports them to the agent on every call.
+        """
+        raws = {
+            "read": self.yolo_read,
+            "write": self.yolo_write,
+            "create": self.yolo_create,
+            "unlink": self.yolo_unlink,
+        }
+        if not self.is_scope_mode:
+            given = [SCOPE_ENV_VARS[op] for op in SCOPE_OPERATIONS if (raws[op] or "").strip()]
+            if given:
+                logger.warning(
+                    "%s ignored: they apply only with ODOO_YOLO=scope; current yolo_mode=%r",
+                    ", ".join(given),
+                    self.yolo_mode,
+                )
+            return
+
+        errors: List[str] = []
+        for op in SCOPE_OPERATIONS:
+            scope, invalid = parse_model_scope(raws[op])
+            self.scopes[op] = scope
+            if invalid:
+                errors.append(
+                    f"{SCOPE_ENV_VARS[op]} has invalid model names: "
+                    + ", ".join(repr(name) for name in invalid)
+                )
+
+        if all(self.scopes[op].is_empty for op in SCOPE_OPERATIONS) and not errors:
+            errors.append(
+                "ODOO_YOLO=scope needs at least one model in ODOO_YOLO_READ, "
+                "ODOO_YOLO_WRITE, ODOO_YOLO_CREATE or ODOO_YOLO_UNLINK"
+            )
+
+        # The write tools read the record too (existence check, display_name
+        # in the result), so every model they reach must be readable.
+        read = self.scopes["read"]
+        for op in ("write", "create", "unlink"):
+            scope = self.scopes[op]
+            if scope.all_models and not read.all_models:
+                errors.append(f"{SCOPE_ENV_VARS[op]}=* needs ODOO_YOLO_READ=*")
+                continue
+            uncovered = sorted(model for model in scope.models if not read.covers(model))
+            if uncovered:
+                errors.append(
+                    f"{SCOPE_ENV_VARS[op]} lists {', '.join(uncovered)}, "
+                    "which ODOO_YOLO_READ does not cover"
+                )
+
+        for op in ("write", "create", "unlink"):
+            if self.scopes[op].all_models:
+                logger.warning(
+                    "%s=*: %s is allowed on EVERY model. Use a list of models unless "
+                    "this is really meant.",
+                    SCOPE_ENV_VARS[op],
+                    op,
+                )
+        if all(self.scopes[op].all_models for op in SCOPE_OPERATIONS):
+            logger.warning(
+                "ODOO_YOLO=scope with every list set to * is full access, the same as "
+                "ODOO_YOLO=true without call_model_method"
+            )
+
+        if errors:
+            self.scope_error = "; ".join(errors)
+            logger.error(
+                "Scope configuration error: %s. The server starts, but every tool call "
+                "returns this error and nothing reaches Odoo.",
+                self.scope_error,
+            )
+
+    @property
+    def is_scope_mode(self) -> bool:
+        """Whether per-model permissions come from the ODOO_YOLO_* lists."""
+        return self.yolo_mode == "scope"
+
+    @property
+    def bypasses_access_control(self) -> bool:
+        """Whether every model is open to the mode's operations (read or full YOLO).
+
+        ``is_yolo_enabled`` decides the transport (standard XML-RPC endpoints,
+        no MCP module); this decides whether the access gates run. Scope mode
+        is YOLO for the first and gated for the second.
+        """
+        return self.yolo_mode in ("read", "true")
+
+    def scope_for(self, operation: str) -> ModelScope:
+        """The scope list of an operation (scope mode); empty if unknown."""
+        if operation == "delete":
+            operation = "unlink"
+        return self.scopes.get(operation, ModelScope())
+
+    @property
+    def yolo_mode_description(self) -> str:
+        """Short label of the YOLO level for logs and tool metadata."""
+        return {"read": "READ-ONLY", "true": "FULL ACCESS", "scope": "SCOPED"}.get(
+            self.yolo_mode, "OFF"
+        )
+
+    def describe_scope(self) -> str:
+        """The four scope lists in one line, for logs and the agent."""
+        return ", ".join(
+            f"{SCOPE_ENV_VARS[op]}={self.scope_for(op).describe()}" for op in SCOPE_OPERATIONS
+        )
 
     @property
     def uses_api_key(self) -> bool:
@@ -303,6 +487,8 @@ def load_config(env_file: Optional[Path] = None) -> OdooConfig:
             return "read"
         elif yolo_env in ["true", "1", "yes", "full"]:
             return "true"
+        elif yolo_env in ["scope", "scoped"]:
+            return "scope"
         else:
             # Invalid value - will be caught by validation
             return yolo_env
@@ -331,6 +517,10 @@ def load_config(env_file: Optional[Path] = None) -> OdooConfig:
         locale=os.getenv("ODOO_LOCALE", "").strip() or None,
         allowed_companies=get_company_ids_env("ODOO_ALLOWED_COMPANIES"),
         yolo_mode=get_yolo_mode(),
+        yolo_read=os.getenv("ODOO_YOLO_READ", ""),
+        yolo_write=os.getenv("ODOO_YOLO_WRITE", ""),
+        yolo_create=os.getenv("ODOO_YOLO_CREATE", ""),
+        yolo_unlink=os.getenv("ODOO_YOLO_UNLINK", ""),
         rpc_transport=os.getenv("ODOO_RPC_TRANSPORT", "").strip().lower() or "auto",
         enable_method_calls=get_bool_env("ODOO_MCP_ENABLE_METHOD_CALLS", False),
         allowed_hosts=parse_allowed_hosts(),

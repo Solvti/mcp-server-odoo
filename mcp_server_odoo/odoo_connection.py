@@ -169,6 +169,11 @@ class OdooConnection:
                     "📖 YOLO MODE: READ-ONLY - Connecting to standard Odoo endpoints. "
                     "Write operations will be blocked. Safe for demos and testing."
                 )
+            elif config.yolo_mode == "scope":
+                logger.warning(
+                    "YOLO MODE: SCOPED - Connecting to standard Odoo endpoints. "
+                    f"Access limited to {config.describe_scope()}"
+                )
             elif config.yolo_mode == "true":
                 logger.warning(
                     "🚨 YOLO MODE: FULL ACCESS - Connecting to standard Odoo endpoints. "
@@ -1019,7 +1024,7 @@ class OdooConnection:
             return self.authenticate(database)
 
         if self.config.is_yolo_enabled:
-            mode_desc = "read-only" if self.config.yolo_mode == "read" else "full access"
+            mode_desc = self.config.yolo_mode_description.lower()
             logger.info(f"Authenticating in YOLO {mode_desc} mode for database '{db_name}'")
         else:
             logger.info(f"Authenticating in standard MCP mode for database '{db_name}'")

@@ -420,7 +420,7 @@ class TestYoloMode:
             )
 
     def test_json2_is_refused_in_standard_mode(self):
-        with pytest.raises(ValueError, match="json2 needs ODOO_YOLO=read or true"):
+        with pytest.raises(ValueError, match="json2 needs ODOO_YOLO=read, true or scope"):
             OdooConfig(url="http://localhost:8069", api_key="k", rpc_transport="json2")
 
     def test_yolo_mode_from_env(self, monkeypatch):
