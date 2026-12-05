@@ -11,6 +11,18 @@ An MCP server that enables AI assistants like Claude to interact with Odoo ERP s
 
 **Works with any Odoo instance!** Use [YOLO mode](#yolo-mode-developmenttesting-only-) for quick testing and demos with any standard Odoo installation. For enterprise security, access controls, and production use, install the [Odoo MCP module](https://apps.odoo.com/apps/modules/19.0/mcp_server).
 
+## Solvti fork
+
+This is Solvti's fork of [ivnvxd/mcp-server-odoo](https://github.com/ivnvxd/mcp-server-odoo), based on v0.9.0. It adds one thing to upstream:
+
+- **Scope mode (`ODOO_YOLO=scope`)**: per-model permissions for an Odoo without the MCP module, such as Odoo 13. `ODOO_YOLO_READ`, `ODOO_YOLO_WRITE`, `ODOO_YOLO_CREATE` and `ODOO_YOLO_UNLINK` list the models each operation is allowed on, and the server refuses everything else, nested writes on related models included. A wrong list does not stop the server: every call returns the error to the agent. See [Scope Mode](#scope-mode-per-model-permissions-without-the-module).
+
+Everything else is upstream, unchanged. Releases are tagged `v<upstream version>-solvti.<n>`; install one with:
+
+```
+uvx --from git+https://github.com/Solvti/mcp-server-odoo@v0.9.0-solvti.1 mcp-server-odoo
+```
+
 ## Features
 
 - 🔍 **Search and retrieve** any Odoo record (customers, products, invoices, etc.)
